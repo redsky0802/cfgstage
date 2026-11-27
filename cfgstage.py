@@ -1,11 +1,34 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# MIT License
+#
+# Copyright (c) 2026 RedSky
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Stage Linux configuration files with a separate, Git-friendly permission manifest.
 
 add takes regular files and leaf symlinks; every ancestor below --root is recorded.
 restore accepts files or subtree names and reapplies their shared directory metadata.
 drop removes tracked copies only. The containing checkout should be private if
 the inputs are confidential, since staged files use 0644 and directories use 0755.
-Only content, link targets, mode, numeric UID and GID are represented.
+verify checks staged bytes; rehash accepts edits without recapturing system files.
 Under sudo, staged copies belong to SUDO_UID:SUDO_GID. Use recover with the same
 credentials after interrupting an update. Restore replaces each file atomically.
 """
@@ -13,10 +36,12 @@ import argparse
 from contextlib import contextmanager
 import errno
 import fcntl
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import stat
@@ -29,14 +54,22 @@ class Error(ValueError):
     pass
 
 
+class ChecksumMismatch(Error):
+    pass
+
+
 class Entry(NamedTuple):
     kind: str
     mode: int
     uid: int
     gid: int
+    checksum: str = "-"
 
 
-HEADER = "# cfgstage-v1\ttype\tmode\tuid\tgid\tpath (JSON string)\n"
+HEADER_V1 = "# cfgstage-v1\ttype\tmode\tuid\tgid\tpath (JSON string)\n"
+HEADER = "# cfgstage-v2\ttype\tmode\tuid\tgid\tchecksum\tpath (JSON string)\n"
+ALGORITHMS = {"sha256": 64, "sha512": 128}
+DEFAULT_ALGORITHM = "sha256"
 DIR = os.O_DIRECTORY | os.O_NOFOLLOW
 READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
@@ -65,9 +98,45 @@ def ordered(paths):
     return sorted(paths, key=os.fsencode)
 
 
-def row(path, entry):
+def row(path, entry, header=HEADER):
+    checksum = "" if header == HEADER_V1 else entry.checksum + "\t"
     return (f"{entry.kind}\t{entry.mode:04o}\t{entry.uid}\t{entry.gid}\t"
-            f"{json.dumps(path, ensure_ascii=True)}\n")
+            f"{checksum}{json.dumps(path, ensure_ascii=True)}\n")
+
+
+def write_manifest(stream, entries, header=HEADER):
+    stream.write(header)
+    stream.writelines(row(p, entries[p], header) for p in ordered(entries))
+
+
+def transfer(stream, algorithm, dest=None):
+    """Hash exactly the bytes copied, or just copy them when hashing is disabled."""
+    if algorithm == "none":
+        if dest is not None:
+            shutil.copyfileobj(stream, dest)
+        return "-"
+    hasher = hashlib.new(algorithm)
+    while True:
+        chunk = stream.read(128 * 1024)
+        if not chunk:
+            break
+        hasher.update(chunk)
+        if dest is not None:
+            dest.write(chunk)
+    return f"{algorithm}:{hasher.hexdigest()}"
+
+
+def checked_transfer(stream, expected, path, dest=None):
+    algorithm = recorded_algorithm(expected) or "none"
+    actual = transfer(stream, algorithm, dest)
+    if actual != expected:
+        raise ChecksumMismatch(f"{path!r}: expected {expected}, got {actual}")
+
+
+def recorded_algorithm(checksum):
+    if checksum != "-":
+        return checksum.partition(":")[0]
+    return None
 
 
 @contextmanager
@@ -103,7 +172,7 @@ def owner_mode(fd, entry):
     if stat.S_IMODE(st.st_mode) != entry.mode:
         os.chmod(ref, entry.mode)
         st = os.fstat(fd)
-    if attrs(entry.kind, st) != entry:
+    if attrs(entry.kind, st) != entry._replace(checksum="-"):
         raise Error(f"filesystem did not apply requested attributes: {entry}")
 
 
@@ -116,7 +185,7 @@ def file_kind(st, name):
 
 
 @contextmanager
-def source(root, path, expected=None):
+def source(root, path, expected=None, symlinks="preserve"):
     parent, name = os.path.split(path)
     with at_dir(root, parent) as fd:
         st = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -124,6 +193,12 @@ def source(root, path, expected=None):
         if expected and kind != expected:
             raise Error(f"{path!r}: expected {expected}, found {kind}")
         if kind == "l":
+            if symlinks == "error":
+                raise Error(f"{path!r}: symbolic link rejected by --symlinks=error")
+            if symlinks == "skip":
+                print(f"cfgstage: skipping symbolic link {path!r}", file=sys.stderr)
+                yield attrs(kind, st), None
+                return
             if stat.S_IMODE(st.st_mode) != 0o777:
                 raise Error(f"{path!r}: cannot reproduce nonstandard symlink permissions on Linux")
             with io.BytesIO(os.fsencode(os.readlink(name, dir_fd=fd))) as stream:
@@ -145,12 +220,14 @@ def leaf_exists(fd, name):
     return True
 
 
-def install(fd, name, entry, stream):
+def install(fd, name, entry, stream, *, path=None):
     """Create beside the destination, set metadata, then publish by rename."""
     leaf_exists(fd, name)
     temp = ".cfgstage-" + secrets.token_hex(12)
     if entry.kind == "l":
-        os.symlink(stream.read(), temp, dir_fd=fd)
+        target = stream.read()
+        checked_transfer(io.BytesIO(target), entry.checksum, path or name)
+        os.symlink(target, temp, dir_fd=fd)
     else:
         out = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
     try:
@@ -160,7 +237,7 @@ def install(fd, name, entry, stream):
                 os.chown(temp, entry.uid, entry.gid, dir_fd=fd, follow_symlinks=False)
         else:
             with os.fdopen(out, "wb") as dest:
-                shutil.copyfileobj(stream, dest)
+                checked_transfer(stream, entry.checksum, path or name, dest)
                 dest.flush()
                 owner_mode(dest.fileno(), entry)
         os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
@@ -184,14 +261,27 @@ def make_dir(root, path):
 
 def read_manifest(path):
     with os.fdopen(os.open(path, READ), "r", encoding="ascii") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode) or stream.readline() != HEADER:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise Error(f"invalid manifest: {path}")
+        header = stream.readline()
+        if header not in (HEADER, HEADER_V1):
             raise Error(f"invalid manifest: {path}")
         entries = {}
         for line_no, line in enumerate(stream, 2):
             try:
-                kind, mode, uid, gid, quoted = line.rstrip("\n").split("\t")
+                fields = line.rstrip("\n").split("\t")
+                if header == HEADER_V1:
+                    kind, mode, uid, gid, quoted = fields
+                    checksum = "-"
+                else:
+                    kind, mode, uid, gid, checksum, quoted = fields
+                    if checksum != "-":
+                        algorithm, sep, digest = checksum.partition(":")
+                        if (kind == "d" or not sep or ALGORITHMS.get(algorithm) != len(digest)
+                                or not re.fullmatch(r"[0-9a-f]+", digest)):
+                            raise ValueError("invalid checksum")
                 key = json.loads(quoted)
-                entry = Entry(kind, int(mode, 8), int(uid), int(gid))
+                entry = Entry(kind, int(mode, 8), int(uid), int(gid), checksum)
                 if (kind not in ("d", "f", "l") or not isinstance(key, str)
                         or pathname(key) != key or key in entries
                         or not 0 <= entry.mode <= 0o7777
@@ -205,7 +295,7 @@ def read_manifest(path):
     leaves = [key for key, entry in entries.items() if entry.kind != "d"]
     if ancestors(leaves) != {key for key, entry in entries.items() if entry.kind == "d"}:
         raise Error(f"{path}: inconsistent directory entries")
-    return entries
+    return header, entries
 
 
 def input_paths(args):
@@ -259,17 +349,17 @@ class Store:
                    for base in (self.stage, self.meta, self.pending)):
                 raise Error(f"path overlaps the store: {path!r}")
 
-    def prepare(self, command, root, entries, leaves, work):
+    def prepare(self, command, root, entries, leaves, work, checksum, symlinks):
         changed = dict(entries)
-        dirs = ancestors(leaves)
         if command == "add":
-            for path in ordered(dirs):
-                with at_dir(root, path) as fd:
-                    changed[path] = attrs("d", os.fstat(fd))
-            for i, path in enumerate(leaves):
-                with source(root, path) as (entry, stream), (work / str(i)).open("xb") as dest:
-                    changed[path] = entry
-                    shutil.copyfileobj(stream, dest)
+            captured = []
+            for path in leaves:
+                with source(root, path, symlinks=symlinks) as (entry, stream):
+                    if stream is None:
+                        continue
+                    with (work / str(len(captured))).open("xb") as dest:
+                        changed[path] = entry._replace(checksum=transfer(stream, checksum, dest))
+                captured.append(path)
                 if path not in entries:
                     parent, name = os.path.split(path)
                     try:
@@ -279,27 +369,35 @@ class Store:
                         exists = False
                     if exists:
                         raise Error(f"untracked staging file already exists: {path!r}")
+            if not captured:
+                return False
+            leaves = captured
+            dirs = ancestors(leaves)
+            for path in ordered(dirs):
+                with at_dir(root, path) as fd:
+                    changed[path] = attrs("d", os.fstat(fd))
             for path in dirs | set(leaves):
                 if path in entries and (changed[path].kind == "d") != (entries[path].kind == "d"):
                     raise Error(f"file/directory conflict; drop the old selection first: {path!r}")
         else:
+            dirs = ancestors(leaves)
             for path in leaves:
                 del changed[path]
             dirs -= ancestors(p for p, e in changed.items() if e.kind != "d")
             for path in dirs:
                 del changed[path]
         with (work / "manifest").open("x", encoding="ascii") as stream:
-            stream.write(HEADER)
-            stream.writelines(row(p, changed[p]) for p in ordered(changed))
+            write_manifest(stream, changed)
         plan = [command, leaves, ordered(dirs), invoking_owner()]
         (work / "operations").write_text(json.dumps(plan), encoding="ascii")
+        return True
 
     def apply(self):
         work = self.pending
         command, leaves, dirs, owner = json.loads((work / "operations").read_text("ascii"))
         if command not in ("add", "drop") or any(pathname(p) != p for p in leaves + dirs):
             raise Error("invalid pending operation")
-        entries = read_manifest(work / "manifest")
+        _, entries = read_manifest(work / "manifest")
         folder = Entry("d", 0o755, *owner)
         regular = Entry("f", 0o644, *owner)
         if command == "add":
@@ -312,9 +410,9 @@ class Store:
                     owner_mode(fd, folder)
             for i, path in enumerate(leaves):
                 parent, name = os.path.split(path)
-                entry = regular._replace(kind=entries[path].kind)
+                entry = regular._replace(kind=entries[path].kind, checksum=entries[path].checksum)
                 with at_dir(self.stage, parent) as fd, (work / str(i)).open("rb") as data:
-                    install(fd, name, entry, data)
+                    install(fd, name, entry, data, path=path)
         else:
             deleting_dirs = set(dirs)
             for path in leaves + list(reversed(dirs)):
@@ -340,21 +438,57 @@ class Store:
         os.rename(self.pending, trash)  # retire the complete journal before cleanup
         shutil.rmtree(trash)
 
-    def update(self, command, root, entries, leaves):
+    def update(self, command, root, entries, leaves, checksum=DEFAULT_ALGORITHM, symlinks="preserve"):
         with tempfile.TemporaryDirectory(prefix=".cfgstage-", dir=self.stage.parent) as tmp:
             work = Path(tmp) / "work"
             work.mkdir(mode=0o700)
-            self.prepare(command, root, entries, leaves, work)
+            if not self.prepare(command, root, entries, leaves, work, checksum, symlinks):
+                return
             os.rename(work, self.pending)
             self.finish(work)
 
+    def rehash(self, entries, leaves, algorithm):
+        for path in leaves:
+            entry = entries[path]
+            selected = algorithm or recorded_algorithm(entry.checksum) or DEFAULT_ALGORITHM
+            with source(self.stage, path, entry.kind) as (_, data):
+                entries[path] = entry._replace(checksum=transfer(data, selected))
+        # Read every selected item before publishing the updated manifest in one rename.
+        with tempfile.TemporaryFile("w+", encoding="ascii", dir=self.stage.parent) as stream:
+            write_manifest(stream, entries)
+            stream.seek(0)
+            regular = Entry("f", 0o644, *invoking_owner())
+            with at_dir(self.stage.parent) as fd:
+                install(fd, self.meta.name, regular, stream.buffer)
 
-def restore(store, root, entries, leaves, dry):
+
+def verify(store, entries, leaves):
+    failed = False
+    for path in leaves:
+        entry = entries[path]
+        status = "OK" if entry.checksum != "-" else "UNRECORDED"
+        try:
+            with source(store.stage, path, entry.kind) as (_, data):
+                checked_transfer(data, entry.checksum, path)
+        except ChecksumMismatch as exc:
+            status = "MISMATCH"
+            print(f"cfgstage: {exc}", file=sys.stderr)
+        except (OSError, Error) as exc:
+            status = "ERROR"
+            print(f"cfgstage: {path!r}: {exc}", file=sys.stderr)
+        print(f"{status}\t{json.dumps(path)}")
+        if status != "OK":
+            failed = True
+    return int(failed)
+
+
+def restore(store, root, entries, leaves, dry, verify_checksums):
     dirs = ordered(ancestors(leaves))
     for path in dirs + leaves:
         if entries[path].kind != "d":
-            with source(store.stage, path, entries[path].kind):
-                pass
+            with source(store.stage, path, entries[path].kind) as (_, data):
+                if verify_checksums:
+                    checked_transfer(data, entries[path].checksum, path)
         parent, name = os.path.split(path)
         try:
             if entries[path].kind == "d":
@@ -374,8 +508,10 @@ def restore(store, root, entries, leaves, dry):
     for path in leaves:
         parent, name = os.path.split(path)
         entry = entries[path]
+        if not verify_checksums:
+            entry = entry._replace(checksum="-")
         with source(store.stage, path, entry.kind) as (_, data), at_dir(root, parent) as fd:
-            install(fd, name, entry, data)
+            install(fd, name, entry, data, path=path)
     for path in reversed(dirs):
         with at_dir(root, path) as fd:
             owner_mode(fd, entries[path])
@@ -390,6 +526,8 @@ def main():
     subs = parser.add_subparsers(dest="command", required=True)
     for cmd, help_text in (("add", "capture or refresh selected files and links"),
                            ("restore", "install staged contents and original attributes"),
+                           ("verify", "check selected staged files and link targets"),
+                           ("rehash", "accept staged edits by updating only their checksums"),
                            ("drop", "remove staged copies and prune unused directory records"),
                            ("list", "print the sorted permission manifest"),
                            ("recover", "finish an interrupted add or drop")):
@@ -401,7 +539,20 @@ def main():
         sub.add_argument("paths", nargs="*", help="paths relative to system root, with optional leading /")
         if cmd != "add":
             sub.add_argument("--all", action="store_true", help="select all tracked files")
+        if cmd in ("restore", "drop"):
             sub.add_argument("-n", "--dry-run", action="store_true", help="show affected records")
+        if cmd in ("add", "rehash"):
+            default = DEFAULT_ALGORITHM if cmd == "add" else None
+            detail = ("default: sha256" if cmd == "add" else
+                      "default: recorded algorithm, or sha256 for unrecorded entries")
+            sub.add_argument("--checksum", choices=[*ALGORITHMS, "none"], default=default,
+                             help=f"algorithm for selected files and links ({detail})")
+        if cmd == "add":
+            sub.add_argument("--symlinks", choices=("preserve", "skip", "error"), default="preserve",
+                             help="how to capture a final symbolic link (default: preserve)")
+        if cmd == "restore":
+            sub.add_argument("--no-verify", action="store_true",
+                             help="skip content checksums, retaining path and type checks")
     args = parser.parse_args()
     store = Store(args.stage)
     with at_dir(store.stage.parent, readable=True) as lock:
@@ -414,7 +565,7 @@ def main():
         if os.path.lexists(store.pending):
             raise Error("unfinished update; fix the reported cause and run 'recover' with the same --stage")
         try:
-            entries = read_manifest(store.meta)
+            header, entries = read_manifest(store.meta)
         except FileNotFoundError:
             if args.command != "add":
                 raise
@@ -424,9 +575,7 @@ def main():
                         raise Error(f"no manifest for nonempty staging directory: {store.stage}")
             entries = {}
         if args.command == "list":
-            sys.stdout.write(HEADER)
-            for path in ordered(entries):
-                sys.stdout.write(row(path, entries[path]))
+            write_manifest(sys.stdout, entries, header)
             return
         paths = input_paths(args)
         if args.command == "add":
@@ -435,21 +584,28 @@ def main():
             selected = paths
         else:
             selected = select(entries, paths, args.all)
-        root = Path(args.root).resolve(strict=True) if args.command != "drop" else None
-        if root is not None:
+        if args.command in ("add", "restore"):
+            root = Path(args.root).resolve(strict=True)
             store.check_root(root, selected)
-        if args.command == "restore":
-            restore(store, root, entries, selected, args.dry_run)
+        if args.command == "add":
+            store.update("add", root, entries, selected, args.checksum, args.symlinks)
+        elif args.command == "restore":
+            restore(store, root, entries, selected, args.dry_run, not args.no_verify)
+        elif args.command == "verify":
+            return verify(store, entries, selected)
+        elif args.command == "rehash":
+            if selected:
+                store.rehash(entries, selected, args.checksum)
         elif args.command == "drop" and args.dry_run:
             remaining = {p for p, e in entries.items() if e.kind != "d"} - set(selected)
             for path in ordered(set(selected) | (ancestors(selected) - ancestors(remaining))):
                 sys.stdout.write(row(path, entries[path]))
         elif selected:
-            store.update(args.command, root, entries, selected)
+            store.update("drop", None, entries, selected)
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except (OSError, ValueError, KeyError) as error:
         sys.exit(f"cfgstage: {error}")
