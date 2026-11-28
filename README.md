@@ -57,10 +57,11 @@ readlink restored/etc/demo/current
 
 ## 安装、暂存位置与权限
 
-需要 Linux、Python 3.7 或更高版本及标准库。脚本使用 `fcntl.flock`、`O_PATH` 和 `/proc/self/fd`。直接运行 `python3 cfgstage.py --help` 即可，也可以把它安装成命令：
+需要 Linux、Python 3.7 或更高版本及标准库。脚本使用 `fcntl.flock`、`O_PATH` 和 `/proc/self/fd`。可以直接运行 `python3 cfgstage.py --help`。日常使用建议安装到 `/usr/local/bin`。平时运行 `cfgstage`，需要提权时运行 `sudo cfgstage`。
 
 ```sh
-install -Dm755 cfgstage.py "$HOME/.local/bin/cfgstage"
+sudo install -Dm755 cfgstage.py /usr/local/bin/cfgstage
+cfgstage --help
 ```
 
 下文假定 `cfgstage` 已在 `PATH` 中。全局选项放在子命令之前：
