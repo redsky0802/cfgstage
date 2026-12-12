@@ -51,15 +51,15 @@ cfgstage restore -n /etc/hosts
 
 ## 维护暂存区
 
-按改动发生的位置选择命令。`verify` 比较的是暂存副本与清单中的摘要。即使系统原件已经改变，原来的副本仍可能显示 `OK`。
+系统原件有改动时重新 `add`。如果改的是暂存副本，先审阅差异，再用 `rehash` 更新摘要。`verify` 比较的是暂存副本与清单中的摘要。即使系统原件已经改变，原来的副本仍可能显示 `OK`。
 
 ```mermaid
 flowchart TD
-    live["首次采集或系统原件更新"] -->|add| store["rootfs/ 和 rootfs.tsv"]
-    edit["手工修改并审阅暂存副本"] -->|rehash 仅更新摘要| store
-    remove["决定不再收录某个文件"] -->|drop| store
-    store -->|verify| review["检查校验结果和文件差异"]
-    review -->|确认后| archive["提交到 Git 或打包"]
+    live["系统原件"] -->|add| store["暂存区"]
+    edit["副本改动"] -->|rehash| store
+    remove["停止跟踪"] -->|drop| store
+    store -->|verify| review["核对改动"]
+    review -->|确认后| archive["Git 或 tar"]
 ```
 
 ### 系统原件有改动（`add`）
@@ -111,23 +111,25 @@ cfgstage verify /etc/hosts
 
 ```mermaid
 flowchart TD
-    source["解包或检出归档"] --> check{"verify 的结果"}
-    check -->|OK| preview["restore -n 预览路径和属性"]
-    check -->|UNRECORDED| inspect["另行核实无摘要的条目"]
+    source["暂存区"] --> check{"verify"}
+    check -->|OK| preview["restore -n"]
+    check -->|UNRECORDED| inspect["人工核实"]
     inspect -->|确认后| preview
-    check -->|MISMATCH 或 ERROR| fix["检查副本、清单和文件类型"]
-    fix -->|修正后重新校验| check
-    preview -->|确认范围和权限| write["restore 写入目标系统"]
+    check -->|MISMATCH / ERROR| fix["排查并修正"]
+    fix --> check
+    preview -->|确认预览| write["restore"]
 ```
 
 ### 在新机器上直接运行
 
-先查看清单并校验副本。若结果中有多种状态，请逐项处理。
+先查看清单并校验副本。逐项处理校验结果后，再预览还原范围。
 
 ```sh
 python3 ./cfgstage.py list
 python3 ./cfgstage.py verify --all
 ```
+
+遇到 `UNRECORDED` 时，清单里没有可供比对的摘要，请另行核实文件内容。遇到 `MISMATCH` 或 `ERROR` 时，检查暂存副本、清单和文件类型，解决问题后重新校验。
 
 `restore` 默认写入当前系统的 `/`。以下示例选择 `/etc/hosts`，把目标限制在新建目录内。若从救援系统还原到挂载在 `/mnt/target` 的系统分区，将两条命令的 `--root` 都设为 `/mnt/target` 即可。此时脚本和 Python 运行在救援系统中。
 
@@ -307,15 +309,15 @@ Both `list` and the restore preview show `/etc` and `/etc/hosts` because restori
 
 ## Maintaining the staging tree
 
-Choose the command based on where you made the change. `verify` compares staged copies with the checksums in the manifest. A staged file can still report `OK` after the original has changed on the system.
+Run `add` again if you changed the original on the system. If you edited the staged copy, review the changes before using `rehash` to update its checksum. `verify` compares staged copies with the checksums in the manifest. A staged file can still report `OK` after the original has changed on the system.
 
 ```mermaid
 flowchart TD
-    live["New or changed system file"] -->|add| store["rootfs/ and rootfs.tsv"]
-    edit["Reviewed edits to a staged copy"] -->|rehash updates checksums| store
-    remove["Stop tracking a file"] -->|drop| store
-    store -->|verify| review["Review results and file changes"]
-    review -->|Approve changes| archive["Commit to Git or create a tar archive"]
+    live["System file"] -->|add| store["Staging area"]
+    edit["Staged edits"] -->|rehash| store
+    remove["Stop tracking"] -->|drop| store
+    store -->|verify| review["Review"]
+    review -->|Approve| archive["Git or tar"]
 ```
 
 ### Capture changes on the system (`add`)
@@ -367,23 +369,25 @@ On a new machine or in a rescue environment, change into the directory where you
 
 ```mermaid
 flowchart TD
-    source["Unpack or check out the archive"] --> check{"verify result"}
-    check -->|OK| preview["Preview paths and attributes with restore -n"]
-    check -->|UNRECORDED| inspect["Check files without checksums separately"]
-    inspect -->|After review| preview
-    check -->|MISMATCH or ERROR| fix["Check copies, manifest and file types"]
-    fix -->|Verify again after fixing| check
-    preview -->|Confirm paths and permissions| write["Write files with restore"]
+    source["Staging area"] --> check{"verify"}
+    check -->|OK| preview["restore -n"]
+    check -->|UNRECORDED| inspect["Check file"]
+    inspect -->|Approve| preview
+    check -->|MISMATCH / ERROR| fix["Fix issue"]
+    fix --> check
+    preview -->|Confirm preview| write["restore"]
 ```
 
 ### Run directly on a new machine
 
-Inspect the manifest and verify the staged copies. If you get a mix of results, review each entry.
+Inspect the manifest and verify the staged copies. Review each result before previewing the restore.
 
 ```sh
 python3 ./cfgstage.py list
 python3 ./cfgstage.py verify --all
 ```
+
+For `UNRECORDED`, check the file contents separately because the manifest has no checksum to compare against. For `MISMATCH` or `ERROR`, inspect the staged copy, manifest and file type. Fix the problem and run `verify` again.
 
 By default, `restore` writes to `/` on the current system. This example restores `/etc/hosts` into a new directory. If you are using a rescue system and the target filesystem is mounted at `/mnt/target`, use `--root /mnt/target` for both the preview and the restore. Python and the script run on the rescue system.
 
