@@ -24,6 +24,7 @@
 
 """Stage Linux configuration files with a separate, Git-friendly permission manifest.
 
+Use absolute configuration paths such as /etc/hosts within the selected system root.
 add takes regular files and leaf symlinks; every ancestor below --root is recorded.
 restore accepts files or subtree names and reapplies their shared directory metadata.
 drop removes tracked copies only. The containing checkout should be private if
@@ -58,6 +59,10 @@ class ChecksumMismatch(Error):
     pass
 
 
+class RelativePathError(Error):
+    pass
+
+
 class Entry(NamedTuple):
     kind: str
     mode: int
@@ -75,8 +80,9 @@ READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
 
 def pathname(s):
-    # Use one manifest key for "etc/hosts" and "/etc/hosts". The caller
-    # chooses the filesystem root when opening that path.
+    # The leading slash denotes the system root, even when --root is elsewhere.
+    if not s.startswith("/"):
+        raise RelativePathError(f"configuration path must start with '/': {s!r}")
     parts = s.split("/")
     if ".." in parts or "\0" in s:
         raise Error(f"invalid path: {s!r}")
@@ -306,21 +312,31 @@ def read_manifest(path):
 
 
 def input_paths(args):
-    paths = list(args.paths)
+    # Check the input sources before filtering. An empty list must never
+    # turn a restricted selection into an operation on the whole archive.
+    if getattr(args, "all", False) and (args.paths or args.files_from is not None):
+        raise Error("--all cannot be combined with paths or -T")
+    paths = {pathname(s) for s in args.paths}
+    skipped = False
     if args.files_from is not None:
         data = (sys.stdin.buffer.read() if args.files_from == "-"
                 else Path(args.files_from).read_bytes())
-        paths.extend(os.fsdecode(s) for s in data.split(b"\0" if args.null else b"\n") if s)
+        for number, raw in enumerate(data.split(b"\0" if args.null else b"\n"), 1):
+            if not raw:
+                continue
+            try:
+                paths.add(pathname(os.fsdecode(raw)))
+            except RelativePathError as exc:
+                print(f"cfgstage: {args.files_from}:{number}: skipping entry: {exc}", file=sys.stderr)
+                skipped = True
     elif args.null:
         raise Error("--null requires --files-from")
-    return ordered({pathname(s) for s in paths})
+    return ordered(paths), skipped
 
 
 def select(entries, paths, all_entries):
     leaves = {p for p, e in entries.items() if e.kind != "d"}
     if all_entries:
-        if paths:
-            raise Error("--all and explicit paths are mutually exclusive")
         return ordered(leaves)
     if not paths:
         raise Error("specify paths, --files-from, or --all")
@@ -557,9 +573,10 @@ def main():
         sub = subs.add_parser(cmd, help=help_text, allow_abbrev=False)
         if cmd in ("list", "recover"):
             continue
-        sub.add_argument("-T", "--files-from", metavar="FILE", help="one path per line; '-' reads stdin")
+        sub.add_argument("-T", "--files-from", metavar="FILE",
+                         help="one path per line ('-' for stdin). Skip relative paths and exit 1 if any were skipped")
         sub.add_argument("-0", "--null", action="store_true", help="NUL-delimited input with -T")
-        sub.add_argument("paths", nargs="*", help="paths relative to system root, with optional leading /")
+        sub.add_argument("paths", nargs="*", help="absolute paths within the system root (e.g. /etc/hosts)")
         if cmd != "add":
             sub.add_argument("--all", action="store_true", help="select all tracked files")
         if cmd in ("restore", "drop"):
@@ -602,7 +619,9 @@ def main():
         if args.command == "list":
             write_manifest(sys.stdout, entries, header)
             return
-        paths = input_paths(args)
+        paths, skipped = input_paths(args)
+        if skipped and not paths:
+            return 1
         if args.command == "add":
             if not paths:
                 raise Error("add requires at least one file")
@@ -617,7 +636,7 @@ def main():
         elif args.command == "restore":
             restore(store, root, entries, selected, args.dry_run, not args.no_verify)
         elif args.command == "verify":
-            return verify(store, entries, selected)
+            return verify(store, entries, selected) or int(skipped)
         elif args.command == "rehash":
             if selected:
                 store.rehash(entries, selected, args.checksum)
@@ -627,6 +646,7 @@ def main():
                 sys.stdout.write(row(path, entries[path]))
         elif selected:
             store.update("drop", None, entries, selected)
+        return int(skipped)
 
 
 if __name__ == "__main__":

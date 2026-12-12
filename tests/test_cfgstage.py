@@ -66,12 +66,68 @@ class StageTest(StageTestCase):
         multiline = self.a.parent / "two\nlines"
         multiline.write_bytes(b"newline\n")
         paths = self.base / "files.list"
-        paths.write_bytes(b"/etc/a\n\netc/name #1 \n")
+        paths.write_bytes(b"/etc/a\n\n/etc/name #1 \n")
         self.cli("add", "-T", paths)
         self.cli("add", "-0", "-T", "-", data=b"/etc/two\nlines\0/etc/a\0")
         expected = {"/etc", "/etc/a", "/etc/name #1 ", "/etc/two\nlines"}
         self.assertEqual(set(self.records()), expected)
         self.cli("verify", "--all")
+
+    def test_relative_argument_rejects_the_whole_selection(self):
+        self.cli("add", "/etc/a", "/etc/b")
+        before = self.manifest.read_bytes()
+        self.a.write_bytes(b"changed\n")
+        for command in ("add", "restore", "verify", "rehash", "drop"):
+            with self.subTest(command=command):
+                root = self.target if command == "restore" else self.system
+                result = self.cli(command, "/etc/a", "etc/b", root=root, code=1)
+                self.assertIn(b"must start with '/'", result.stderr)
+                self.assertIn(b"etc/b", result.stderr)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(self.manifest.read_bytes(), before)
+                self.assertEqual((self.stage / "etc/a").read_bytes(), b"sample\n")
+                self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_files_from_reports_relative_paths_and_keeps_valid_entries(self):
+        (self.base / "files.list").write_bytes(b"/etc/a\n\netc/b\n./etc/b\n/etc/link\n")
+        result = self.cli("add", "-T", "files.list", root="./system", stage="./rootfs", code=1)
+        self.assertIn(b"files.list:3:", result.stderr)
+        self.assertIn(b"'etc/b'", result.stderr)
+        self.assertIn(b"files.list:4:", result.stderr)
+        self.assertIn(b"'./etc/b'", result.stderr)
+        self.assertEqual(set(self.records()), {"/etc", "/etc/a", "/etc/link"})
+        self.assertFalse((self.stage / "etc/b").exists())
+        self.cli("verify", "--all")
+
+    def test_null_list_skips_one_record_and_still_verifies(self):
+        self.cli("add", "/etc/a", "/etc/b")
+        data = b"etc/b\0/etc/a\0"
+        result = self.cli("verify", "-0", "-T", "-", data=data, code=1)
+        self.assertIn(b"etc/b", result.stderr)
+        self.assertEqual(result.stdout, b'OK\t"/etc/a"\n')
+        self.cli("drop", "-0", "-T", "-", data=data, code=1)
+        self.assertEqual(set(self.records()), {"/etc", "/etc/b"})
+        self.cli("verify", "--all")
+
+    def test_no_valid_list_entries_never_selects_everything(self):
+        self.cli("add", "-T", "-", data=b"etc/a\n", code=1)
+        self.assertFalse(self.manifest.exists())
+        self.assertFalse(self.stage.exists())
+        self.cli("add", "/etc/a")
+        before = self.manifest.read_bytes()
+        self.cli("drop", "-T", "-", data=b"etc/a\n", code=1)
+        self.assertEqual(self.manifest.read_bytes(), before)
+        for data in (b"", b"etc/a\n", b"/etc/a\n"):
+            with self.subTest(data=data):
+                result = self.cli("drop", "--all", "-T", "-", data=data, code=1)
+                self.assertIn(b"--all", result.stderr)
+                self.assertEqual(self.manifest.read_bytes(), before)
+        self.cli("verify", "--all")
+
+    def test_invalid_absolute_path_in_list_remains_fatal(self):
+        self.cli("add", "-T", "-", data=b"/etc/a\n/etc/../etc/b\n", code=1)
+        self.assertFalse(self.manifest.exists())
+        self.assertFalse(self.stage.exists())
 
     def test_drop_preview_and_directory_pruning(self):
         self.cli("add", "/etc/a", "/etc/b")

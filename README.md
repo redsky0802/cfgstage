@@ -4,20 +4,24 @@
 
 ## 简体中文
 
-cfgstage 把选定的 Linux 配置文件复制到可编辑的暂存目录，并用一份清单记录还原时需要的文件属性。
+cfgstage 用于归档和还原 Linux 配置。它从系统目录树中选取文件和符号链接，在暂存区保留原有的目录结构，并用清单记录还原所需的属性。
+
+**配置路径必须以 `/` 开头。** 每个条目都用它在系统目录树中的绝对路径标识。例如，采集、校验和还原 `/etc/hosts` 时都写 `/etc/hosts`。命令行直接传入 `etc/hosts` 或 `./etc/hosts` 会报错，整条命令不执行。暂存副本和清单默认保存在当前工作目录下。
 
 | 归档时一起保存 | 内容 |
 | --- | --- |
-| `rootfs/` | 按原路径存放的文件和符号链接，例如 `rootfs/etc/hosts` |
-| `rootfs.tsv` | 文件、链接及其父目录的类型、权限、数字 UID/GID 和可选的内容摘要 |
+| `./rootfs/` | 可编辑的暂存副本，例如 `./rootfs/etc/hosts` |
+| `./rootfs.tsv` | 文件、链接及其父目录的类型、权限、数字 UID/GID 和可选的内容摘要 |
 
-暂存副本可由普通用户编辑。还原时，cfgstage 按清单设置原始属性，可以只还原一个文件，也可以选择整棵已收录的子树。
+采集和还原可以用 `--root` 指定不同的系统根。同一个 `/etc/hosts` 条目，采集时用 `--root ./live` 就从 `./live/etc/hosts` 读取，还原时用 `--root ./restored` 就写入 `./restored/etc/hosts`。
+
+普通用户可以编辑暂存副本。还原时，cfgstage 按清单设置原始属性，可以只还原一个文件，也可以选择整棵已收录的子树。
 
 ### 运行方式
 
 cfgstage 是单文件脚本，在 Linux 上使用 Python 3.7 或更高版本的标准库。
 
-**临时使用或在新系统上还原**　可随归档带上 `cfgstage.py`，直接用 Python 运行，无需安装。下文的 `cfgstage` 都可以替换为 `python3 /路径/cfgstage.py`。默认暂存区在**当前工作目录**下。已有归档可直接跳到[还原配置](#还原配置)。
+**临时使用或在新系统上还原**　可随归档带上 `cfgstage.py`，直接用 Python 运行，无需安装。下文的 `cfgstage` 都可以替换为 `python3 /路径/cfgstage.py`。已有归档可直接跳到[还原配置](#还原配置)。
 
 ```sh
 python3 ./cfgstage.py --help
@@ -189,9 +193,11 @@ cfgstage [--stage DIR] [--root ROOT] COMMAND [OPTIONS] [PATH ...]
 
 - `--stage DIR` 指定暂存目录，默认是当前目录下的 `./rootfs`。清单位于同级，名称追加 `.tsv`。暂存目录的父目录须已存在。首次采集可使用空目录或由脚本创建暂存目录。
 - `--root ROOT` 指定 `add` 的来源或 `restore` 的目标，默认是 `/`。根目录须已存在。例如 `cfgstage --root ./live add /etc/hosts` 从 `live/etc/hosts` 采集。
-- `etc/hosts` 和 `/etc/hosts` 指向同一条目。路径中禁止 `..` 分量。
+- 命令行的 `PATH` 和 `-T` 列表中的每个条目都必须以 `/` 开头。重复的 `/` 和单独的 `.` 分量会被忽略，禁止使用 `..` 分量。校验 `./rootfs/etc/hosts` 时用 `cfgstage verify /etc/hosts`。
+- `--root` 和 `--stage` 指定的目录、`-T` 指定的列表文件本身都可以使用相对于当前工作目录的路径。
 - `-T FILE` 每行读一个路径，`-T -` 从标准输入读。空行忽略，空格和 `#` 是文件名的一部分。带换行的文件名可用 `-0 -T -` 配合 NUL 分隔的输入。
-- 如需递归收录一棵实际目录树，可以在系统根为 `/` 时运行 `find /etc/example \( -type f -o -type l \) -print0 | cfgstage add -0 -T -`。对自定义根，请向脚本传入相对该根的路径。
+- 列表中的相对路径会逐条报错并跳过。标准错误会标出来源和行号（`-0` 模式为记录号）。其余有效路径照常处理，只要跳过了相对路径，命令就返回 1。若全部跳过，则不做任何改动。含 `..` 的绝对路径仍会使整条命令失败。
+- 如需递归收录一棵实际目录树，可以在系统根为 `/` 时运行 `find /etc/example \( -type f -o -type l \) -print0 | cfgstage add -0 -T -`。若指定 `--root /mnt/system`，列表中应写 `/etc/example/file`，省去挂载点前缀 `/mnt/system`。
 - `restore`、`drop`、`verify`、`rehash` 接受文件、已收录的目录或 `-T FILE`。也可单独指定 `--all`。选择 `/etc/net` 时会包含其子树中的已跟踪文件，邻近的 `/etc/network` 属于另一棵子树。
 - 路径中间各级目录均须为实际目录。例如系统上的 `/var/run` 是目录链接时，可用其真实路径 `/run/...` 采集。清单中的末级链接可以指向文件、目录或尚不存在的目标。
 
@@ -254,12 +260,16 @@ cfgstage 采用 [MIT 许可证](LICENSE)。单独分发 `cfgstage.py` 时，文�
 
 ## English
 
-cfgstage copies selected Linux configuration files into an editable staging tree. A separate manifest records the attributes needed to restore them.
+cfgstage archives and restores Linux configuration files. It copies selected files and symlinks into a staging tree, preserving their directory structure, and records the attributes needed for restoration in a manifest.
+
+**Configuration paths must start with `/`.** Each entry is identified by its absolute path within the system tree. Use `/etc/hosts` to capture, verify or restore that file. Passing `etc/hosts` or `./etc/hosts` directly on the command line aborts the entire command before any changes are made. By default, cfgstage saves the staging tree and manifest in the current working directory.
 
 | Save both together | Contents |
 | --- | --- |
-| `rootfs/` | Files and symlinks at their original paths within the tree, such as `rootfs/etc/hosts` |
-| `rootfs.tsv` | Type, mode, numeric UID/GID and optional checksums for the files and symlinks, plus the attributes of their parent directories |
+| `./rootfs/` | Editable staged copies, such as `./rootfs/etc/hosts` |
+| `./rootfs.tsv` | Type, mode, numeric UID/GID and optional checksums for the files and symlinks, plus the attributes of their parent directories |
+
+Use `--root` to select different system roots for capture and restore. For the same `/etc/hosts` entry, `add` with `--root ./live` reads `./live/etc/hosts`, and `restore` with `--root ./restored` writes `./restored/etc/hosts`.
 
 You can edit the staged copies as a regular user. When you restore a single file or a tracked subtree, cfgstage applies the original attributes from the manifest.
 
@@ -267,7 +277,7 @@ You can edit the staged copies as a regular user. When you restore a single file
 
 cfgstage is a single Python script for Linux. It requires Python 3.7 or later and uses only the standard library.
 
-**One-time use or recovery on a new system.** Include `cfgstage.py` in your archive and run it directly with Python. You can replace `cfgstage` in any example below with `python3 /path/to/cfgstage.py`. By default, cfgstage looks for the staging tree in the **current working directory**. If you already have an archive, skip to [Restoring files](#restoring-files).
+**One-time use or recovery on a new system.** Include `cfgstage.py` in your archive and run it directly with Python. You can replace `cfgstage` in any example below with `python3 /path/to/cfgstage.py`. If you already have an archive, skip to [Restoring files](#restoring-files).
 
 ```sh
 python3 ./cfgstage.py --help
@@ -439,9 +449,11 @@ Place global options before the subcommand.
 
 - `--stage DIR` selects the staging directory, which defaults to `./rootfs` in the current working directory. Its sibling manifest has the same name with `.tsv` appended. The parent directory must exist. For the first capture, use an empty staging directory or let cfgstage create it.
 - `--root ROOT` sets the source for `add` or the destination for `restore`. It defaults to `/` and must already exist. For example, `cfgstage --root ./live add /etc/hosts` reads `live/etc/hosts`.
-- `etc/hosts` and `/etc/hosts` select the same entry. Paths cannot contain `..` components.
+- Both `PATH` arguments and entries in a `-T` list must start with `/`. Repeated slashes and `.` components are ignored. A `..` component is invalid. To check `./rootfs/etc/hosts`, run `cfgstage verify /etc/hosts`.
+- The directories passed to `--root` and `--stage` and the list file passed to `-T` can be relative to the current working directory.
 - `-T FILE` reads one path per line. Use `-T -` to read standard input. Empty lines are ignored. Spaces and `#` are part of filenames. For paths containing newlines, use `-0 -T -` with NUL-delimited input.
-- To capture a directory tree recursively with `/` as the source root, run `find /etc/example \( -type f -o -type l \) -print0 | cfgstage add -0 -T -`. For a custom root, pass paths relative to that root.
+- cfgstage skips each relative path in a list and reports its source and line number (record number with `-0`) on standard error. It processes the remaining valid paths and exits with status 1 if it skipped any relative paths. If all paths are skipped, nothing changes. An absolute path containing `..` still aborts the entire command.
+- To capture a directory tree recursively with `/` as the source root, run `find /etc/example \( -type f -o -type l \) -print0 | cfgstage add -0 -T -`. With `--root /mnt/system`, list `/etc/example/file`, omitting the mount point prefix `/mnt/system`.
 - `restore`, `drop`, `verify` and `rehash` accept individual files, tracked directories or `-T FILE`. Use `--all` on its own to select everything. Selecting `/etc/net` includes its tracked descendants and leaves the neighboring `/etc/network` subtree alone.
 - Every intermediate path component must be a real directory. If `/var/run` is a symlink, for example, capture its files under `/run/...` instead. A symlink at the end of a path can point to a file, a directory or a missing target.
 
