@@ -75,6 +75,8 @@ READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
 
 def pathname(s):
+    # Use one manifest key for "etc/hosts" and "/etc/hosts". The caller
+    # chooses the filesystem root when opening that path.
     parts = s.split("/")
     if ".." in parts or "\0" in s:
         raise Error(f"invalid path: {s!r}")
@@ -150,6 +152,7 @@ def at_dir(root, path="/", readable=False):
             os.close(fd)
             fd = child
         if readable:
+            # Reopen the pinned directory for operations such as listdir and flock.
             child = os.open(".", DIR | os.O_RDONLY, dir_fd=fd)
             os.close(fd)
             fd = child
@@ -201,10 +204,13 @@ def source(root, path, expected=None, symlinks="preserve"):
                 return
             if stat.S_IMODE(st.st_mode) != 0o777:
                 raise Error(f"{path!r}: cannot reproduce nonstandard symlink permissions on Linux")
+            # Hash and archive the link text itself, even for dangling links.
             with io.BytesIO(os.fsencode(os.readlink(name, dir_fd=fd))) as stream:
                 yield attrs(kind, st), stream
         else:
             with os.fdopen(os.open(name, READ, dir_fd=fd), "rb") as stream:
+                # The path may now refer to a different file. Take attributes
+                # from the same open file that supplies the bytes.
                 st = os.fstat(stream.fileno())
                 if file_kind(st, path) != "f":
                     raise Error(f"{path!r}: file type changed during read")
@@ -292,6 +298,7 @@ def read_manifest(path):
             except (TypeError, ValueError) as exc:
                 raise Error(f"{path}:{line_no}: invalid entry") from exc
             entries[key] = entry
+    # Directory records must cover exactly the parents needed by the leaves.
     leaves = [key for key, entry in entries.items() if entry.kind != "d"]
     if ancestors(leaves) != {key for key, entry in entries.items() if entry.kind == "d"}:
         raise Error(f"{path}: inconsistent directory entries")
@@ -357,6 +364,8 @@ class Store:
                 with source(root, path, symlinks=symlinks) as (entry, stream):
                     if stream is None:
                         continue
+                    # apply() uses each leaf's position as its payload name.
+                    # Skipped symlinks must leave no gaps in this sequence.
                     with (work / str(len(captured))).open("xb") as dest:
                         changed[path] = entry._replace(checksum=transfer(stream, checksum, dest))
                 captured.append(path)
@@ -383,6 +392,7 @@ class Store:
             dirs = ancestors(leaves)
             for path in leaves:
                 del changed[path]
+            # Keep shared parents as long as any tracked leaf still needs them.
             dirs -= ancestors(p for p, e in changed.items() if e.kind != "d")
             for path in dirs:
                 del changed[path]
@@ -393,11 +403,15 @@ class Store:
         return True
 
     def apply(self):
+        # Recovery replays the whole plan, including steps that already ran.
+        # The journal holds the captured bytes so the source can be offline.
         work = self.pending
         command, leaves, dirs, owner = json.loads((work / "operations").read_text("ascii"))
         if command not in ("add", "drop") or any(pathname(p) != p for p in leaves + dirs):
             raise Error("invalid pending operation")
         _, entries = read_manifest(work / "manifest")
+        # Original ownership and modes live in the manifest for restore.
+        # Staged copies belong to the user who initiated the update.
         folder = Entry("d", 0o755, *owner)
         regular = Entry("f", 0o644, *owner)
         if command == "add":
@@ -426,8 +440,10 @@ class Store:
                         elif leaf_exists(fd, name):
                             os.unlink(name, dir_fd=fd)
                 except FileNotFoundError:
+                    # A previous attempt may already have removed this subtree.
                     pass
                 except OSError as exc:
+                    # Untracked children can keep a directory on disk after drop.
                     if path not in deleting_dirs or exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
                         raise
         with at_dir(self.stage.parent) as fd, (work / "manifest").open("rb") as data:
@@ -435,7 +451,9 @@ class Store:
 
     def finish(self, trash):
         self.apply()
-        os.rename(self.pending, trash)  # retire the complete journal before cleanup
+        # Even after the manifest is installed, recover may replay this plan.
+        # Rename it before cleanup so recover only sees complete journals.
+        os.rename(self.pending, trash)
         shutil.rmtree(trash)
 
     def update(self, command, root, entries, leaves, checksum=DEFAULT_ALGORITHM, symlinks="preserve"):
@@ -444,6 +462,8 @@ class Store:
             work.mkdir(mode=0o700)
             if not self.prepare(command, root, entries, leaves, work, checksum, symlinks):
                 return
+            # Publish the plan outside the temporary directory so it survives
+            # cleanup if applying the update fails.
             os.rename(work, self.pending)
             self.finish(work)
 
@@ -484,6 +504,8 @@ def verify(store, entries, leaves):
 
 def restore(store, root, entries, leaves, dry, verify_checksums):
     dirs = ordered(ancestors(leaves))
+    # Preflight the entire selection before writing. With verification enabled,
+    # install() rechecks recorded digests in case a staged file changed.
     for path in dirs + leaves:
         if entries[path].kind != "d":
             with source(store.stage, path, entries[path].kind) as (_, data):
@@ -512,6 +534,7 @@ def restore(store, root, entries, leaves, dry, verify_checksums):
             entry = entry._replace(checksum="-")
         with source(store.stage, path, entry.kind) as (_, data), at_dir(root, parent) as fd:
             install(fd, name, entry, data, path=path)
+    # A restrictive parent mode could prevent access to unfinished children.
     for path in reversed(dirs):
         with at_dir(root, path) as fd:
             owner_mode(fd, entries[path])
@@ -555,6 +578,8 @@ def main():
                              help="skip content checksums, retaining path and type checks")
     args = parser.parse_args()
     store = Store(args.stage)
+    # The parent exists before the first add and stays in place when the
+    # manifest is replaced. Readers take the same lock before checking pending.
     with at_dir(store.stage.parent, readable=True) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if args.command == "recover":
