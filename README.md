@@ -2,7 +2,7 @@
 
 [简体中文](#简体中文) · [English](#english)
 
-## 简体中文
+<a name="简体中文"></a>
 
 cfgstage 用于归档和还原 Linux 配置。它从系统目录树中选取文件和符号链接，在暂存区保留原有的目录结构，并用清单记录还原所需的属性。
 
@@ -17,7 +17,7 @@ cfgstage 用于归档和还原 Linux 配置。它从系统目录树中选取文�
 
 普通用户可以编辑暂存副本。还原时，cfgstage 按清单设置原始属性，可以只还原一个文件，也可以选择整棵已收录的子树。
 
-### 运行方式
+## 运行方式
 
 cfgstage 是单文件脚本，在 Linux 上使用 Python 3.7 或更高版本的标准库。
 
@@ -34,7 +34,7 @@ sudo install -Dm755 cfgstage.py /usr/local/bin/cfgstage
 cfgstage --help
 ```
 
-### 第一次归档
+## 第一次归档
 
 在一个仅自己可访问的空目录中运行以下命令。示例采集 `/etc/hosts`，校验暂存副本，最后用 `-n` 预览还原范围。
 
@@ -49,7 +49,7 @@ cfgstage restore -n /etc/hosts
 
 **暂存权限**　暂存目录为 `0755`，普通文件和清单为 `0644`。私钥和口令文件的副本也会获得这一权限，外层工作目录宜设为 `0700`。需要提权读取原件时可使用 `sudo cfgstage add`，暂存副本和清单归 `SUDO_UID:SUDO_GID` 指定的用户所有。
 
-### 维护暂存区
+## 维护暂存区
 
 按改动发生的位置选择命令。`verify` 比较的是暂存副本与清单中的摘要。即使系统原件已经改变，原来的副本仍可能显示 `OK`。
 
@@ -62,7 +62,7 @@ flowchart TD
     review -->|确认后| archive["提交到 Git 或打包"]
 ```
 
-#### 系统原件有改动（`add`）
+### 系统原件有改动（`add`）
 
 在系统上修改了 `/etc/hosts`，或只改了它的权限、属主、属组时，重新采集该路径。
 
@@ -77,7 +77,7 @@ cfgstage verify /etc/hosts
 
 `add` 默认使用 SHA-256。先前使用 SHA-512 的文件若要沿用该算法，需再次指定 `--checksum sha512`。首次收录某个路径时，暂存区中同名的未跟踪文件会使采集失败。
 
-#### 批量采集
+### 批量采集
 
 `add` 接受普通文件和末级符号链接。可用 `cfgstage add -T files.list` 重新采集整份列表。以下 `files.list` 每行列出一个路径。
 
@@ -88,7 +88,7 @@ cfgstage verify /etc/hosts
 
 `files.list` 是你准备的输入列表，`rootfs.tsv` 是 cfgstage 生成的还原清单。从列表删去一行，已收录的副本仍会保留。若列表中的系统原件已删除，`add` 会在发布前报错，旧归档保留。要从归档移除它，请使用 `drop`。
 
-#### 接受手工编辑（`rehash`）
+### 接受手工编辑（`rehash`）
 
 如果改动来自 `rootfs/etc/hosts`，请先审阅副本，再更新这一项的摘要并复核。
 
@@ -99,13 +99,13 @@ cfgstage verify /etc/hosts
 
 `rehash` 只更新清单中的摘要，保留副本和原始权限记录。若所选文件缺失或类型有误，整份旧清单会保留。`verify` 和 `rehash` 都可以在原系统离线时使用。
 
-#### 移出归档（`drop`）
+### 移出归档（`drop`）
 
 如果决定从上面的归档中移除 `/etc/resolv.conf`，先用 `cfgstage drop -n /etc/resolv.conf` 预览。确认后运行 `cfgstage drop /etc/resolv.conf`。若以后还要按同一份 `files.list` 采集，记得同步删掉对应行。
 
 `drop` 只清理暂存区和清单。若父目录下已无跟踪条目，其目录记录也会移除。实际目录为空时才删除，未跟踪的相邻文件会保留。`drop --all` 会留下暂存根和仅含表头的清单。
 
-### 还原配置
+## 还原配置
 
 在新机器或救援环境中，进入解包或检出后的目录。下面假定 `cfgstage.py`、`rootfs/` 和 `rootfs.tsv` 位于同一目录。还原只需要归档内容和兼容的脚本，原机器和 `files.list` 都可以离线。
 
@@ -120,7 +120,7 @@ flowchart TD
     preview -->|确认范围和权限| write["restore 写入目标系统"]
 ```
 
-#### 在新机器上直接运行
+### 在新机器上直接运行
 
 先查看清单并校验副本。若结果中有多种状态，请逐项处理。
 
@@ -144,13 +144,13 @@ sudo python3 ./cfgstage.py --root ./restored restore /etc/hosts
 
 这会写入 `restored/etc/hosts`，并设置 `restored/etc` 的属性。已存在的共享父目录也会受影响，目标根 `restored/` 自身的属性保持原样。若要还原全部条目，预览和实际执行时都用 `--all` 替换路径参数。
 
-#### 预检和写入
+### 预检和写入
 
 `restore` 先预检整批所选条目。已有摘要不匹配时，它会在创建目录或替换文件之前退出。写入时会再次核对已有摘要，逐个原子替换文件，随后从最深一级开始设置目录属性。`-n` 无法验证实际写入权限。
 
 没有摘要的条目可以直接还原。仅在明确需要部署尚未接受的编辑时使用 `restore --no-verify`。该选项跳过内容摘要比较，仍检查路径和类型，并保留清单中的原摘要。
 
-### 操作中断后怎么办
+## 操作中断后怎么办
 
 | 现场情况 | 处理方式 |
 | --- | --- |
@@ -161,7 +161,7 @@ sudo python3 ./cfgstage.py --root ./restored restore /etc/hosts
 
 进程中断时，暂存区可能只有部分文件已更新。请在事务完成后再提交或打包。单个文件的原子替换无法保证整批更新的原子性或断电持久性。
 
-### 用 Git 或 tar 归档
+## 用 Git 或 tar 归档
 
 **首次纳入 Git**　请在存放配置的 Git 仓库中执行。普通的 `git diff` 会略过未跟踪文件。确认 `rootfs/` 下的内容都需要归档后，先加入索引，再审阅待提交的内容。
 
@@ -181,9 +181,9 @@ tar -czf gateway-config.tar.gz cfgstage.py rootfs/ rootfs.tsv
 
 **跨平台检出**　在配置仓库的 `.gitattributes` 中加入 `rootfs/** -text`，可防止换行转换改变文件摘要。自定义暂存名时相应调整路径。`core.symlinks=false` 会把符号链接检出为普通文件，还原时即使指定 `--no-verify` 也会遇到类型错误。在 Windows 上可浏览和编辑归档。如需在 Windows 上运行 cfgstage，可在 WSL2 的 Linux 文件系统中重新克隆仓库。
 
-### 用法参考
+## 用法参考
 
-#### 路径与选择范围
+### 路径与选择范围
 
 ```text
 cfgstage [--stage DIR] [--root ROOT] COMMAND [OPTIONS] [PATH ...]
@@ -207,7 +207,7 @@ cfgstage [--stage DIR] [--root ROOT] COMMAND [OPTIONS] [PATH ...]
 | `skip` | 报告并跳过，继续收录其余文件。已收录的同名条目保留原副本和摘要。若所有输入都被跳过，暂存区不发生写入 |
 | `error` | 报错并放弃本次收录，已准备好的其他文件也不会发布 |
 
-#### 摘要与校验结果
+### 摘要与校验结果
 
 `add --checksum none` 关闭本次采集的摘要，也会清除所选条目之前的摘要。普通文件按内容的原始字节计算，符号链接按链接目标路径的字节计算，链接指向的文件内容不参与计算。
 
@@ -224,7 +224,7 @@ cfgstage [--stage DIR] [--root ROOT] COMMAND [OPTIONS] [PATH ...]
 
 对于有效选择，全部匹配时退出码为 0，空清单的 `verify --all` 也返回 0。出现后三种状态中的任意一种时返回 1。清单有误等操作错误也返回非零。
 
-#### 清单格式与兼容性
+### 清单格式与兼容性
 
 `rootfs.tsv` 是按路径原始字节排序的 ASCII 文本。v2 数据行有六列，以制表符分隔。示例最后一行的摘要对应目标字符串 `../absent`（无结尾换行）。
 
@@ -241,7 +241,7 @@ l	0777	0	0	sha256:b5686f0fcc5670efa634e548d8e30ed5e9955450f1736d62b2cd64111162ef
 
 独立空目录、时间戳、ACL、扩展属性（包括 Linux capabilities）、硬链接关系和设备节点均不在保存范围内。
 
-### 开发与许可
+## 开发与许可
 
 脚本依赖 Linux 的 `fcntl.flock`、`O_PATH` 和 `/proc/self/fd`。在项目目录运行完整的 CLI 回归测试，或按文件选择一组测试。
 
@@ -258,7 +258,7 @@ cfgstage 采用 [MIT 许可证](LICENSE)。单独分发 `cfgstage.py` 时，文�
 
 ---
 
-## English
+<a name="english"></a>
 
 cfgstage archives and restores Linux configuration files. It copies selected files and symlinks into a staging tree, preserving their directory structure, and records the attributes needed for restoration in a manifest.
 
@@ -273,7 +273,7 @@ Use `--root` to select different system roots for capture and restore. For the s
 
 You can edit the staged copies as a regular user. When you restore a single file or a tracked subtree, cfgstage applies the original attributes from the manifest.
 
-### Running cfgstage
+## Running cfgstage
 
 cfgstage is a single Python script for Linux. It requires Python 3.7 or later and uses only the standard library.
 
@@ -290,7 +290,7 @@ sudo install -Dm755 cfgstage.py /usr/local/bin/cfgstage
 cfgstage --help
 ```
 
-### Your first archive
+## Your first archive
 
 Start in an empty directory that only you can access. These commands capture `/etc/hosts`, show the manifest, verify the staged copy and preview a restore with `-n`.
 
@@ -305,7 +305,7 @@ Both `list` and the restore preview show `/etc` and `/etc/hosts` because restori
 
 **Staging permissions.** Staged directories have mode `0755`. Regular files and the manifest have mode `0644`. This also applies to copies of private keys and password files, so keep the enclosing working directory private with mode `0700`. If reading the originals requires elevated privileges, use `sudo cfgstage add`. The staged copies and manifest will belong to the user identified by `SUDO_UID:SUDO_GID`.
 
-### Maintaining the staging tree
+## Maintaining the staging tree
 
 Choose the command based on where you made the change. `verify` compares staged copies with the checksums in the manifest. A staged file can still report `OK` after the original has changed on the system.
 
@@ -318,7 +318,7 @@ flowchart TD
     review -->|Approve changes| archive["Commit to Git or create a tar archive"]
 ```
 
-#### Capture changes on the system (`add`)
+### Capture changes on the system (`add`)
 
 Run `add` again after changing `/etc/hosts` on the system, even if you only changed its mode, owner or group.
 
@@ -333,7 +333,7 @@ Each `add` reads the selected originals again, computes checksums using the opti
 
 `add` defaults to SHA-256 on every invocation. To keep using SHA-512 for a file, specify `--checksum sha512` again. When first capturing a path, `add` refuses to overwrite an untracked file at that path in the staging tree.
 
-#### Capture a list of files
+### Capture a list of files
 
 `add` accepts regular files and symlinks in the final path component. Use `cfgstage add -T files.list` to capture every path in a list like this one, with one path per line.
 
@@ -344,7 +344,7 @@ Each `add` reads the selected originals again, computes checksums using the opti
 
 You supply `files.list` as input. cfgstage generates `rootfs.tsv` for restoration. Removing a line from the input list leaves the staged copy in place. If a listed file has disappeared from the system, `add` fails before publishing the update and preserves the previous archive. Use `drop` to remove the file from the archive.
 
-#### Accept edits to a staged copy (`rehash`)
+### Accept edits to a staged copy (`rehash`)
 
 After editing `rootfs/etc/hosts`, review your changes, then update and verify its checksum.
 
@@ -355,13 +355,13 @@ cfgstage verify /etc/hosts
 
 `rehash` updates only the checksums in the manifest. It preserves the staged files and their recorded attributes. If any selected file is missing or has the wrong type, the entire previous manifest stays in place. Both `verify` and `rehash` work while the original system is offline.
 
-#### Remove files from the archive (`drop`)
+### Remove files from the archive (`drop`)
 
 To stop tracking `/etc/resolv.conf` in the example above, preview the change with `cfgstage drop -n /etc/resolv.conf`. Once you have checked the selection, run `cfgstage drop /etc/resolv.conf`. If you plan to reuse `files.list`, remove the corresponding line as well.
 
 `drop` affects only the staging tree and manifest. When a directory has no tracked files left beneath it, cfgstage removes its manifest entry. It removes the directory on disk only if it is empty, preserving untracked files. `drop --all` leaves the staging root and a manifest containing only the header.
 
-### Restoring files
+## Restoring files
 
 On a new machine or in a rescue environment, change into the directory where you unpacked the archive or checked out the repository. The examples assume `cfgstage.py`, `rootfs/` and `rootfs.tsv` are together. A compatible script and the archived files are sufficient even if the original machine and `files.list` are unavailable.
 
@@ -376,7 +376,7 @@ flowchart TD
     preview -->|Confirm paths and permissions| write["Write files with restore"]
 ```
 
-#### Run directly on a new machine
+### Run directly on a new machine
 
 Inspect the manifest and verify the staged copies. If you get a mix of results, review each entry.
 
@@ -400,13 +400,13 @@ sudo python3 ./cfgstage.py --root ./restored restore /etc/hosts
 
 This writes `restored/etc/hosts` and applies the recorded attributes to `restored/etc`. Existing parent directories shared with other files are also affected. The target root `restored/` keeps its own attributes. To restore everything, replace the path argument with `--all` in both commands.
 
-#### Preflight checks and writes
+### Preflight checks and writes
 
 `restore` checks the entire selection before writing. If a recorded checksum does not match, it stops before creating directories or replacing files. During the write pass, cfgstage checks recorded checksums again and replaces each file atomically. It then applies directory attributes, starting with the deepest directories. A dry run with `-n` cannot establish whether the actual writes will succeed.
 
 Entries without checksums can be restored directly. Use `restore --no-verify` only when you intend to deploy edits you have yet to accept. It skips checksum comparisons, still checks paths and file types, and preserves the recorded checksums.
 
-### Recovering from an interruption
+## Recovering from an interruption
 
 | What happened | How to proceed |
 | --- | --- |
@@ -417,7 +417,7 @@ While an update is pending, all other commands, including `list` and `verify`, r
 
 A process interruption can leave the staging tree partially updated. Finish the update before committing or packing the archive. Individual file replacements are atomic. The batch as a whole can be interrupted, and data may be lost on power failure.
 
-### Archiving with Git or tar
+## Archiving with Git or tar
 
 **First commit.** Run these commands in the Git repository where you keep your configurations. Plain `git diff` skips untracked files. Once you have checked that everything under `rootfs/` belongs in the archive, add the files to the index and review the proposed commit.
 
@@ -437,9 +437,9 @@ tar -czf gateway-config.tar.gz cfgstage.py rootfs/ rootfs.tsv
 
 **Cross-platform checkouts.** Add `rootfs/** -text` to `.gitattributes` in the configuration repository to prevent line-ending conversions from changing file checksums. Adjust the path for a custom staging directory. With `core.symlinks=false`, Git checks out symlinks as regular files, which fail the type check even with `--no-verify`. You can view and edit the archive on Windows. To run cfgstage there, clone the repository onto the Linux filesystem in WSL2.
 
-### Command reference
+## Command reference
 
-#### Paths and selection
+### Paths and selection
 
 ```text
 cfgstage [--stage DIR] [--root ROOT] COMMAND [OPTIONS] [PATH ...]
@@ -463,7 +463,7 @@ Place global options before the subcommand.
 | `skip` | Report the link and continue with the remaining files. An existing copy and its checksum are preserved. If all inputs are skipped, the staging tree and manifest stay as they were. |
 | `error` | Reject the capture before publishing any of the prepared files. |
 
-#### Checksums and verification results
+### Checksums and verification results
 
 `add --checksum none` disables checksums for this capture and clears any existing checksums on the selected entries. Regular files are hashed over their raw contents. Symlinks are hashed over the bytes of the target path, without following the link.
 
@@ -480,7 +480,7 @@ By default, `rehash` reuses each entry's recorded algorithm and falls back to SH
 
 For a valid selection, `verify` exits with status 0 if all checksums match. `verify --all` also returns 0 for an empty manifest. Any of the other three statuses causes an exit code of 1. Operational errors such as an invalid manifest also produce a nonzero exit code.
 
-#### Manifest format and compatibility
+### Manifest format and compatibility
 
 `rootfs.tsv` is an ASCII text file sorted by the raw bytes of each path. Each v2 data row has six tab-separated fields. The checksum on the last line below covers the target string `../absent` without a trailing newline.
 
@@ -497,7 +497,7 @@ The type is `d` for a directory, `f` for a regular file or `l` for a symlink. Th
 
 The manifest omits standalone empty directories, timestamps, ACLs, extended attributes (including Linux capabilities), hard link relationships and device nodes.
 
-### Development and license
+## Development and license
 
 The script relies on `fcntl.flock`, `O_PATH` and `/proc/self/fd` on Linux. From the project directory, run the entire CLI regression suite or select one test module.
 
